@@ -1,4 +1,4 @@
-﻿const { Client, GatewayIntentBits, Partials, SlashCommandBuilder, ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder, ChannelType, EmbedBuilder, PermissionFlagsBits } = require('discord.js');
+﻿const { Client, GatewayIntentBits, Partials, SlashCommandBuilder, ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder, ChannelType, EmbedBuilder, PermissionFlagsBits, OverwriteType } = require('discord.js');
 const { getOrderByOrderId, getOrderByDiscordId, addVouch, db, getSetting, setSetting } = require('./database');
 const { replaceAccount } = require('./inventory');
 const { updateStockMessage } = require('./stockMessage');
@@ -13,6 +13,25 @@ const client = new Client({
   partials: [Partials.Channel]
 });
 
+// ===============================
+//  AUTO-WELCOME
+// ===============================
+client.on('guildMemberAdd', async (member) => {
+  const channel = member.guild.channels.cache.find(ch => ch.name === '👋・welcome');
+  if (!channel) return;
+  channel.send({
+    embeds: [new EmbedBuilder()
+      .setTitle(`👋 Welcome to ${member.guild.name}!`)
+      .setDescription(`${member.user}, glad you're here.\n\n🔹 Check **#📊・live-stock** for stock.\n🔹 Open a ticket in **#🎫・create-ticket**.\n🔹 Leave a review with \`/vouch\`.\n\nEnjoy your premium accounts!`)
+      .setColor(0x00ff00)
+      .setThumbnail(member.user.displayAvatarURL())
+    ]
+  });
+});
+
+// ===============================
+//  BOT READY & SLASH COMMANDS
+// ===============================
 client.once('ready', async () => {
   console.log(`Bot logged in as ${client.user.tag}`);
 
@@ -26,7 +45,8 @@ client.once('ready', async () => {
     new SlashCommandBuilder().setName('addstock').setDescription('Add accounts (Admin only)')
       .addStringOption(opt => opt.setName('product').setDescription('Product name').setRequired(true))
       .addStringOption(opt => opt.setName('accounts').setDescription('email:pass per line').setRequired(true)),
-    new SlashCommandBuilder().setName('setup').setDescription('🛠️ Automatically create the entire server layout (Admin only)')
+    new SlashCommandBuilder().setName('setup').setDescription('🛠️ Automatically create the entire server layout (Admin only)'),
+    new SlashCommandBuilder().setName('fixperms').setDescription('🔧 Fix permissions of existing channels to correct defaults (Admin only)')
   ];
 
   for (const guild of client.guilds.cache) {
@@ -35,10 +55,26 @@ client.once('ready', async () => {
   console.log('Slash commands registered.');
 });
 
-// ------- /setup command -------
+// ===============================
+//  HELPER: correct permission overwrites
+// ===============================
+function getCorrectOverwrites(guild, buyerRole, staffRole) {
+  const everyoneDeny = { id: guild.id, deny: [PermissionFlagsBits.ViewChannel] };
+  const everyoneViewOnly = { id: guild.id, allow: [PermissionFlagsBits.ViewChannel], deny: [PermissionFlagsBits.SendMessages] };
+  const everyoneAllow = { id: guild.id, allow: [PermissionFlagsBits.ViewChannel | PermissionFlagsBits.SendMessages] };
+  const buyerAllow = { id: buyerRole.id, allow: [PermissionFlagsBits.ViewChannel | PermissionFlagsBits.SendMessages] };
+  const staffAllow = { id: staffRole.id, allow: [PermissionFlagsBits.ViewChannel | PermissionFlagsBits.SendMessages] };
+  const staffOnly = { id: guild.id, deny: [PermissionFlagsBits.ViewChannel], allow: [] }; // completely hidden, then staff allowed separately
+  return { everyoneDeny, everyoneViewOnly, everyoneAllow, buyerAllow, staffAllow, staffOnly };
+}
+
+// ===============================
+//  SLASH COMMAND HANDLERS
+// ===============================
 client.on('interactionCreate', async interaction => {
   if (!interaction.isChatInputCommand()) return;
 
+  // --- /setup (creates everything with correct perms) ---
   if (interaction.commandName === 'setup') {
     if (!interaction.member.permissions.has(PermissionFlagsBits.Administrator)) {
       return interaction.reply({ content: '❌ Only server admins can use this.', ephemeral: true });
@@ -58,20 +94,17 @@ client.on('interactionCreate', async interaction => {
       const supportCat = await guild.channels.create({ name: '🛠️ SUPPORT AREA', type: ChannelType.GuildCategory });
       const premiumCat = await guild.channels.create({ name: '🔑 PREMIUM LOUNGE', type: ChannelType.GuildCategory });
 
-      const everyoneDeny = { id: guild.id, deny: ['ViewChannel'] };
-      const everyoneAllow = { id: guild.id, allow: ['ViewChannel'] };
-      const buyerAllow = { id: buyerRole.id, allow: ['ViewChannel'] };
-      const staffAllow = { id: staffRole.id, allow: ['ViewChannel'] };
+      const { everyoneDeny, everyoneViewOnly, everyoneAllow, buyerAllow, staffAllow, staffOnly } = getCorrectOverwrites(guild, buyerRole, staffRole);
 
-      // Create channels
-      const welcomeCh = await guild.channels.create({ name: '👋・welcome', type: ChannelType.GuildText, parent: welcomeCat.id, permissionOverwrites: [everyoneAllow] });
-      const getAccessCh = await guild.channels.create({ name: '🔒・get-access', type: ChannelType.GuildText, parent: welcomeCat.id, permissionOverwrites: [everyoneAllow] });
-      const annCh = await guild.channels.create({ name: '📢・announcements', type: ChannelType.GuildText, parent: welcomeCat.id, permissionOverwrites: [ { id: guild.id, deny: ['SendMessages'] }, staffAllow ] });
-      const liveStockCh = await guild.channels.create({ name: '📊・live-stock', type: ChannelType.GuildText, parent: stockCat.id, permissionOverwrites: [everyoneAllow] });
-      const vouchCh = await guild.channels.create({ name: '⭐・vouches', type: ChannelType.GuildText, parent: stockCat.id, permissionOverwrites: [everyoneAllow] });
-      const proofCh = await guild.channels.create({ name: '📸・service-proof', type: ChannelType.GuildText, parent: stockCat.id, permissionOverwrites: [staffAllow] });
-      const ticketCh = await guild.channels.create({ name: '🎫・create-ticket', type: ChannelType.GuildText, parent: supportCat.id, permissionOverwrites: [everyoneAllow] });
-      const faqCh = await guild.channels.create({ name: '❓・faq', type: ChannelType.GuildText, parent: supportCat.id, permissionOverwrites: [everyoneAllow, { id: guild.id, deny: ['SendMessages'] }] });
+      // Create channels with appropriate overwrites
+      const welcomeCh = await guild.channels.create({ name: '👋・welcome', type: ChannelType.GuildText, parent: welcomeCat.id, permissionOverwrites: [everyoneViewOnly, staffAllow] }); // everyone can see, only staff can write
+      const getAccessCh = await guild.channels.create({ name: '🔒・get-access', type: ChannelType.GuildText, parent: welcomeCat.id, permissionOverwrites: [everyoneViewOnly, staffAllow] }); // read-only until we add button
+      const annCh = await guild.channels.create({ name: '📢・announcements', type: ChannelType.GuildText, parent: welcomeCat.id, permissionOverwrites: [everyoneViewOnly, staffAllow] });
+      const liveStockCh = await guild.channels.create({ name: '📊・live-stock', type: ChannelType.GuildText, parent: stockCat.id, permissionOverwrites: [everyoneViewOnly, staffAllow] }); // read-only
+      const vouchCh = await guild.channels.create({ name: '⭐・vouches', type: ChannelType.GuildText, parent: stockCat.id, permissionOverwrites: [everyoneViewOnly, staffAllow, { id: guild.id, allow: [PermissionFlagsBits.ViewChannel], deny: [PermissionFlagsBits.SendMessages] }] }); // everyone read, only staff send (bot will send via /vouch)
+      const proofCh = await guild.channels.create({ name: '📸・service-proof', type: ChannelType.GuildText, parent: stockCat.id, permissionOverwrites: [staffOnly, staffAllow] }); // only staff view
+      const ticketCh = await guild.channels.create({ name: '🎫・create-ticket', type: ChannelType.GuildText, parent: supportCat.id, permissionOverwrites: [everyoneAllow] }); // everyone can type /ticket here
+      const faqCh = await guild.channels.create({ name: '❓・faq', type: ChannelType.GuildText, parent: supportCat.id, permissionOverwrites: [everyoneViewOnly, staffAllow] });
       const premChat = await guild.channels.create({ name: '💎・premium-chat', type: ChannelType.GuildText, parent: premiumCat.id, permissionOverwrites: [everyoneDeny, buyerAllow, staffAllow] });
       const giveawaysCh = await guild.channels.create({ name: '🎁・giveaways', type: ChannelType.GuildText, parent: premiumCat.id, permissionOverwrites: [everyoneDeny, buyerAllow, staffAllow] });
       const outageCh = await guild.channels.create({ name: '🔔・outage-alerts', type: ChannelType.GuildText, parent: premiumCat.id, permissionOverwrites: [everyoneDeny, buyerAllow, staffAllow] });
@@ -86,7 +119,7 @@ client.on('interactionCreate', async interaction => {
       setSetting('guild_id', guild.id);
 
       await welcomeCh.send({ embeds: [new EmbedBuilder().setTitle('🏆 Welcome to DAN1XSW PREMIUM STORE').setDescription('Your #1 source for premium accounts.\n\nCheck #📊・live-stock for stock, #🎫・create-ticket for support.').setColor(0x00ff00)] });
-      await interaction.editReply({ content: '✅ Setup complete! All channels, roles, and permissions created.', ephemeral: true });
+      await interaction.editReply({ content: '✅ **Setup complete!**\nAll channels, roles, and permissions created with correct settings.\n- Staff can post in read‑only channels.\n- Buyers see premium lounges.\n- Everyone can open tickets.\nUse `/fixperms` if you ever need to reset permissions.', ephemeral: true });
       setTimeout(() => updateStockMessage(client), 2000);
     } catch (e) {
       console.error(e);
@@ -94,7 +127,52 @@ client.on('interactionCreate', async interaction => {
     }
   }
 
-  // ------- /ticket command (modal) -------
+  // --- /fixperms (fix existing channels) ---
+  if (interaction.commandName === 'fixperms') {
+    if (!interaction.member.permissions.has(PermissionFlagsBits.Administrator)) {
+      return interaction.reply({ content: '❌ Only server admins can use this.', ephemeral: true });
+    }
+    await interaction.deferReply({ ephemeral: true });
+    const guild = interaction.guild;
+
+    // Fetch roles from settings or find them
+    let buyerRoleId = getSetting('buyer_role_id');
+    let staffRoleId = getSetting('staff_role_id');
+    const buyerRole = buyerRoleId ? guild.roles.cache.get(buyerRoleId) : guild.roles.cache.find(r => r.name === 'Buyer');
+    const staffRole = staffRoleId ? guild.roles.cache.get(staffRoleId) : guild.roles.cache.find(r => r.name === 'Staff');
+    if (!buyerRole || !staffRole) {
+      return interaction.editReply({ content: '❌ Could not find Buyer or Staff role. Please create them first or run `/setup`.' });
+    }
+
+    const { everyoneDeny, everyoneViewOnly, everyoneAllow, buyerAllow, staffAllow, staffOnly } = getCorrectOverwrites(guild, buyerRole, staffRole);
+
+    const channelNames = {
+      '👋・welcome': [everyoneViewOnly, staffAllow],
+      '🔒・get-access': [everyoneViewOnly, staffAllow],
+      '📢・announcements': [everyoneViewOnly, staffAllow],
+      '📊・live-stock': [everyoneViewOnly, staffAllow],
+      '⭐・vouches': [everyoneViewOnly, staffAllow],
+      '📸・service-proof': [staffOnly, staffAllow],
+      '🎫・create-ticket': [everyoneAllow],
+      '❓・faq': [everyoneViewOnly, staffAllow],
+      '💎・premium-chat': [everyoneDeny, buyerAllow, staffAllow],
+      '🎁・giveaways': [everyoneDeny, buyerAllow, staffAllow],
+      '🔔・outage-alerts': [everyoneDeny, buyerAllow, staffAllow]
+    };
+
+    let fixed = 0;
+    for (const [name, overwrites] of Object.entries(channelNames)) {
+      const channel = guild.channels.cache.find(c => c.name === name && c.type === ChannelType.GuildText);
+      if (channel) {
+        await channel.permissionOverwrites.set(overwrites, 'Automatic permissions fix');
+        fixed++;
+      }
+    }
+
+    await interaction.editReply({ content: `✅ Fixed permissions for **${fixed}** channels.`, ephemeral: true });
+  }
+
+  // --- /ticket (modal) ---
   if (interaction.commandName === 'ticket') {
     const modal = new ModalBuilder().setCustomId('ticket_modal').setTitle('Support Ticket')
       .addComponents(
@@ -104,7 +182,7 @@ client.on('interactionCreate', async interaction => {
     await interaction.showModal(modal);
   }
 
-  // ------- /vouch -------
+  // --- /vouch ---
   if (interaction.commandName === 'vouch') {
     const rating = interaction.options.getInteger('rating');
     const comment = interaction.options.getString('comment');
@@ -120,14 +198,14 @@ client.on('interactionCreate', async interaction => {
     }
   }
 
-  // ------- /stock (admin) -------
+  // --- /stock ---
   if (interaction.commandName === 'stock') {
     if (!interaction.member.permissions.has('Administrator')) return interaction.reply({ content: '❌ Only admins.', ephemeral: true });
     await updateStockMessage(client);
     await interaction.reply({ content: 'Stock embed updated!', ephemeral: true });
   }
 
-  // ------- /addstock (admin) -------
+  // --- /addstock ---
   if (interaction.commandName === 'addstock') {
     if (!interaction.member.permissions.has(PermissionFlagsBits.Administrator)) return interaction.reply({ content: '❌ Admin only.', ephemeral: true });
     const product = interaction.options.getString('product');
@@ -144,7 +222,9 @@ client.on('interactionCreate', async interaction => {
   }
 });
 
-// ------- Modal submit (ticket logic) -------
+// ===============================
+//  MODAL SUBMIT (TICKET)
+// ===============================
 client.on('interactionCreate', async interaction => {
   if (!interaction.isModalSubmit() || interaction.customId !== 'ticket_modal') return;
   const orderId = interaction.fields.getTextInputValue('order_id');
