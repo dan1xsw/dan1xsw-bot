@@ -1,4 +1,4 @@
-﻿const { Client, GatewayIntentBits, Partials, SlashCommandBuilder, ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder, ChannelType, EmbedBuilder, PermissionFlagsBits, OverwriteType } = require('discord.js');
+﻿const { Client, GatewayIntentBits, Partials, SlashCommandBuilder, ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder, ChannelType, EmbedBuilder, PermissionFlagsBits } = require('discord.js');
 const { getOrderByOrderId, getOrderByDiscordId, addVouch, db, getSetting, setSetting } = require('./database');
 const { replaceAccount } = require('./inventory');
 const { updateStockMessage } = require('./stockMessage');
@@ -14,6 +14,12 @@ const client = new Client({
 });
 
 // ===============================
+// GLOBAL ERROR HANDLERS (prevents crashes)
+// ===============================
+process.on('unhandledRejection', (err) => console.error('Unhandled rejection:', err));
+process.on('uncaughtException', (err) => console.error('Uncaught exception:', err));
+
+// ===============================
 //  AUTO-WELCOME
 // ===============================
 client.on('guildMemberAdd', async (member) => {
@@ -26,7 +32,7 @@ client.on('guildMemberAdd', async (member) => {
       .setColor(0x00ff00)
       .setThumbnail(member.user.displayAvatarURL())
     ]
-  });
+  }).catch(err => console.error('Welcome message failed:', err));
 });
 
 // ===============================
@@ -46,7 +52,7 @@ client.once('ready', async () => {
       .addStringOption(opt => opt.setName('product').setDescription('Product name').setRequired(true))
       .addStringOption(opt => opt.setName('accounts').setDescription('email:pass per line').setRequired(true)),
     new SlashCommandBuilder().setName('setup').setDescription('🛠️ Automatically create the entire server layout (Admin only)'),
-    new SlashCommandBuilder().setName('fixperms').setDescription('🔧 Fix permissions of existing channels to correct defaults (Admin only)')
+    new SlashCommandBuilder().setName('fixperms').setDescription('🔧 Fix permissions of existing channels (Admin only)')
   ];
 
   for (const guild of client.guilds.cache) {
@@ -56,7 +62,7 @@ client.once('ready', async () => {
 });
 
 // ===============================
-//  HELPER: correct permission overwrites
+//  HELPER: permission overwrite factory
 // ===============================
 function getCorrectOverwrites(guild, buyerRole, staffRole) {
   const everyoneDeny = { id: guild.id, deny: [PermissionFlagsBits.ViewChannel] };
@@ -64,7 +70,7 @@ function getCorrectOverwrites(guild, buyerRole, staffRole) {
   const everyoneAllow = { id: guild.id, allow: [PermissionFlagsBits.ViewChannel | PermissionFlagsBits.SendMessages] };
   const buyerAllow = { id: buyerRole.id, allow: [PermissionFlagsBits.ViewChannel | PermissionFlagsBits.SendMessages] };
   const staffAllow = { id: staffRole.id, allow: [PermissionFlagsBits.ViewChannel | PermissionFlagsBits.SendMessages] };
-  const staffOnly = { id: guild.id, deny: [PermissionFlagsBits.ViewChannel], allow: [] }; // completely hidden, then staff allowed separately
+  const staffOnly = { id: guild.id, deny: [PermissionFlagsBits.ViewChannel] }; // only staff visible later
   return { everyoneDeny, everyoneViewOnly, everyoneAllow, buyerAllow, staffAllow, staffOnly };
 }
 
@@ -74,21 +80,18 @@ function getCorrectOverwrites(guild, buyerRole, staffRole) {
 client.on('interactionCreate', async interaction => {
   if (!interaction.isChatInputCommand()) return;
 
-  // --- /setup (creates everything with correct perms) ---
+  // --- /setup ---
   if (interaction.commandName === 'setup') {
     if (!interaction.member.permissions.has(PermissionFlagsBits.Administrator)) {
       return interaction.reply({ content: '❌ Only server admins can use this.', ephemeral: true });
     }
     await interaction.deferReply({ ephemeral: true });
     const guild = interaction.guild;
-
     try {
-      // Roles
       const buyerRole = await guild.roles.create({ name: 'Buyer', color: 'Green' });
       const vipRole = await guild.roles.create({ name: 'VIP', color: 'Gold' });
       const staffRole = await guild.roles.create({ name: 'Staff', color: 'Blue' });
 
-      // Categories
       const welcomeCat = await guild.channels.create({ name: '📌 WELCOME & INFO', type: ChannelType.GuildCategory });
       const stockCat = await guild.channels.create({ name: '💸 STOCK & PROOF', type: ChannelType.GuildCategory });
       const supportCat = await guild.channels.create({ name: '🛠️ SUPPORT AREA', type: ChannelType.GuildCategory });
@@ -96,83 +99,86 @@ client.on('interactionCreate', async interaction => {
 
       const { everyoneDeny, everyoneViewOnly, everyoneAllow, buyerAllow, staffAllow, staffOnly } = getCorrectOverwrites(guild, buyerRole, staffRole);
 
-      // Create channels with appropriate overwrites
-      const welcomeCh = await guild.channels.create({ name: '👋・welcome', type: ChannelType.GuildText, parent: welcomeCat.id, permissionOverwrites: [everyoneViewOnly, staffAllow] }); // everyone can see, only staff can write
-      const getAccessCh = await guild.channels.create({ name: '🔒・get-access', type: ChannelType.GuildText, parent: welcomeCat.id, permissionOverwrites: [everyoneViewOnly, staffAllow] }); // read-only until we add button
-      const annCh = await guild.channels.create({ name: '📢・announcements', type: ChannelType.GuildText, parent: welcomeCat.id, permissionOverwrites: [everyoneViewOnly, staffAllow] });
-      const liveStockCh = await guild.channels.create({ name: '📊・live-stock', type: ChannelType.GuildText, parent: stockCat.id, permissionOverwrites: [everyoneViewOnly, staffAllow] }); // read-only
-      const vouchCh = await guild.channels.create({ name: '⭐・vouches', type: ChannelType.GuildText, parent: stockCat.id, permissionOverwrites: [everyoneViewOnly, staffAllow, { id: guild.id, allow: [PermissionFlagsBits.ViewChannel], deny: [PermissionFlagsBits.SendMessages] }] }); // everyone read, only staff send (bot will send via /vouch)
-      const proofCh = await guild.channels.create({ name: '📸・service-proof', type: ChannelType.GuildText, parent: stockCat.id, permissionOverwrites: [staffOnly, staffAllow] }); // only staff view
-      const ticketCh = await guild.channels.create({ name: '🎫・create-ticket', type: ChannelType.GuildText, parent: supportCat.id, permissionOverwrites: [everyoneAllow] }); // everyone can type /ticket here
-      const faqCh = await guild.channels.create({ name: '❓・faq', type: ChannelType.GuildText, parent: supportCat.id, permissionOverwrites: [everyoneViewOnly, staffAllow] });
-      const premChat = await guild.channels.create({ name: '💎・premium-chat', type: ChannelType.GuildText, parent: premiumCat.id, permissionOverwrites: [everyoneDeny, buyerAllow, staffAllow] });
-      const giveawaysCh = await guild.channels.create({ name: '🎁・giveaways', type: ChannelType.GuildText, parent: premiumCat.id, permissionOverwrites: [everyoneDeny, buyerAllow, staffAllow] });
-      const outageCh = await guild.channels.create({ name: '🔔・outage-alerts', type: ChannelType.GuildText, parent: premiumCat.id, permissionOverwrites: [everyoneDeny, buyerAllow, staffAllow] });
+      // Channels with safe creation (per error handling)
+      const welcomeCh = await guild.channels.create({ name: '👋・welcome', type: ChannelType.GuildText, parent: welcomeCat.id, permissionOverwrites: [everyoneViewOnly, staffAllow] }).catch(() => null);
+      const getAccessCh = await guild.channels.create({ name: '🔒・get-access', type: ChannelType.GuildText, parent: welcomeCat.id, permissionOverwrites: [everyoneViewOnly, staffAllow] }).catch(() => null);
+      const annCh = await guild.channels.create({ name: '📢・announcements', type: ChannelType.GuildText, parent: welcomeCat.id, permissionOverwrites: [everyoneViewOnly, staffAllow] }).catch(() => null);
+      const liveStockCh = await guild.channels.create({ name: '📊・live-stock', type: ChannelType.GuildText, parent: stockCat.id, permissionOverwrites: [everyoneViewOnly, staffAllow] }).catch(() => null);
+      const vouchCh = await guild.channels.create({ name: '⭐・vouches', type: ChannelType.GuildText, parent: stockCat.id, permissionOverwrites: [everyoneViewOnly, staffAllow] }).catch(() => null);
+      const proofCh = await guild.channels.create({ name: '📸・service-proof', type: ChannelType.GuildText, parent: stockCat.id, permissionOverwrites: [staffOnly, staffAllow] }).catch(() => null);
+      const ticketCh = await guild.channels.create({ name: '🎫・create-ticket', type: ChannelType.GuildText, parent: supportCat.id, permissionOverwrites: [everyoneAllow] }).catch(() => null);
+      const faqCh = await guild.channels.create({ name: '❓・faq', type: ChannelType.GuildText, parent: supportCat.id, permissionOverwrites: [everyoneViewOnly, staffAllow] }).catch(() => null);
+      const premChat = await guild.channels.create({ name: '💎・premium-chat', type: ChannelType.GuildText, parent: premiumCat.id, permissionOverwrites: [everyoneDeny, buyerAllow, staffAllow] }).catch(() => null);
+      const giveawaysCh = await guild.channels.create({ name: '🎁・giveaways', type: ChannelType.GuildText, parent: premiumCat.id, permissionOverwrites: [everyoneDeny, buyerAllow, staffAllow] }).catch(() => null);
+      const outageCh = await guild.channels.create({ name: '🔔・outage-alerts', type: ChannelType.GuildText, parent: premiumCat.id, permissionOverwrites: [everyoneDeny, buyerAllow, staffAllow] }).catch(() => null);
 
-      // Save IDs
+      // Save IDs only for channels that exist
+      if (liveStockCh) setSetting('stock_channel_id', liveStockCh.id);
+      if (vouchCh) setSetting('vouch_channel_id', vouchCh.id);
+      setSetting('ticket_category_id', supportCat.id);
       setSetting('buyer_role_id', buyerRole.id);
       setSetting('vip_role_id', vipRole.id);
       setSetting('staff_role_id', staffRole.id);
-      setSetting('stock_channel_id', liveStockCh.id);
-      setSetting('vouch_channel_id', vouchCh.id);
-      setSetting('ticket_category_id', supportCat.id);
       setSetting('guild_id', guild.id);
 
-      await welcomeCh.send({ embeds: [new EmbedBuilder().setTitle('🏆 Welcome to DAN1XSW PREMIUM STORE').setDescription('Your #1 source for premium accounts.\n\nCheck #📊・live-stock for stock, #🎫・create-ticket for support.').setColor(0x00ff00)] });
-      await interaction.editReply({ content: '✅ **Setup complete!**\nAll channels, roles, and permissions created with correct settings.\n- Staff can post in read‑only channels.\n- Buyers see premium lounges.\n- Everyone can open tickets.\nUse `/fixperms` if you ever need to reset permissions.', ephemeral: true });
+      if (welcomeCh) {
+        await welcomeCh.send({ embeds: [new EmbedBuilder().setTitle('🏆 Welcome to DAN1XSW PREMIUM STORE').setDescription('Your #1 source for premium accounts.\n\nCheck #📊・live-stock for stock, #🎫・create-ticket for support.').setColor(0x00ff00)] }).catch(() => {});
+      }
+
+      await interaction.editReply({ content: '✅ **Setup complete!**\nAll channels, roles, and permissions created.\nUse `/fixperms` if you ever need to reset permissions.', ephemeral: true });
       setTimeout(() => updateStockMessage(client), 2000);
     } catch (e) {
-      console.error(e);
-      await interaction.editReply({ content: '❌ Setup failed. Check logs.', ephemeral: true });
+      console.error('Setup error:', e);
+      await interaction.editReply({ content: '❌ Setup failed. Check logs.', ephemeral: true }).catch(() => {});
     }
   }
 
-  // --- /fixperms (fix existing channels) ---
+  // --- /fixperms (safe version) ---
   if (interaction.commandName === 'fixperms') {
     if (!interaction.member.permissions.has(PermissionFlagsBits.Administrator)) {
       return interaction.reply({ content: '❌ Only server admins can use this.', ephemeral: true });
     }
     await interaction.deferReply({ ephemeral: true });
     const guild = interaction.guild;
-
-    // Fetch roles from settings or find them
-    let buyerRoleId = getSetting('buyer_role_id');
-    let staffRoleId = getSetting('staff_role_id');
-    const buyerRole = buyerRoleId ? guild.roles.cache.get(buyerRoleId) : guild.roles.cache.find(r => r.name === 'Buyer');
-    const staffRole = staffRoleId ? guild.roles.cache.get(staffRoleId) : guild.roles.cache.find(r => r.name === 'Staff');
-    if (!buyerRole || !staffRole) {
-      return interaction.editReply({ content: '❌ Could not find Buyer or Staff role. Please create them first or run `/setup`.' });
-    }
-
-    const { everyoneDeny, everyoneViewOnly, everyoneAllow, buyerAllow, staffAllow, staffOnly } = getCorrectOverwrites(guild, buyerRole, staffRole);
-
-    const channelNames = {
-      '👋・welcome': [everyoneViewOnly, staffAllow],
-      '🔒・get-access': [everyoneViewOnly, staffAllow],
-      '📢・announcements': [everyoneViewOnly, staffAllow],
-      '📊・live-stock': [everyoneViewOnly, staffAllow],
-      '⭐・vouches': [everyoneViewOnly, staffAllow],
-      '📸・service-proof': [staffOnly, staffAllow],
-      '🎫・create-ticket': [everyoneAllow],
-      '❓・faq': [everyoneViewOnly, staffAllow],
-      '💎・premium-chat': [everyoneDeny, buyerAllow, staffAllow],
-      '🎁・giveaways': [everyoneDeny, buyerAllow, staffAllow],
-      '🔔・outage-alerts': [everyoneDeny, buyerAllow, staffAllow]
-    };
-
-    let fixed = 0;
-    for (const [name, overwrites] of Object.entries(channelNames)) {
-      const channel = guild.channels.cache.find(c => c.name === name && c.type === ChannelType.GuildText);
-      if (channel) {
-        await channel.permissionOverwrites.set(overwrites, 'Automatic permissions fix');
-        fixed++;
+    try {
+      const buyerRole = guild.roles.cache.find(r => r.name === 'Buyer') || guild.roles.cache.get(getSetting('buyer_role_id'));
+      const staffRole = guild.roles.cache.find(r => r.name === 'Staff') || guild.roles.cache.get(getSetting('staff_role_id'));
+      if (!buyerRole || !staffRole) {
+        return interaction.editReply({ content: '❌ Buyer or Staff role not found. Run `/setup` first.' });
       }
-    }
 
-    await interaction.editReply({ content: `✅ Fixed permissions for **${fixed}** channels.`, ephemeral: true });
+      const { everyoneDeny, everyoneViewOnly, everyoneAllow, buyerAllow, staffAllow, staffOnly } = getCorrectOverwrites(guild, buyerRole, staffRole);
+
+      const channelPerms = {
+        '👋・welcome': [everyoneViewOnly, staffAllow],
+        '🔒・get-access': [everyoneViewOnly, staffAllow],
+        '📢・announcements': [everyoneViewOnly, staffAllow],
+        '📊・live-stock': [everyoneViewOnly, staffAllow],
+        '⭐・vouches': [everyoneViewOnly, staffAllow],
+        '📸・service-proof': [staffOnly, staffAllow],
+        '🎫・create-ticket': [everyoneAllow],
+        '❓・faq': [everyoneViewOnly, staffAllow],
+        '💎・premium-chat': [everyoneDeny, buyerAllow, staffAllow],
+        '🎁・giveaways': [everyoneDeny, buyerAllow, staffAllow],
+        '🔔・outage-alerts': [everyoneDeny, buyerAllow, staffAllow]
+      };
+
+      let fixed = 0;
+      for (const [name, overwrites] of Object.entries(channelPerms)) {
+        const channel = guild.channels.cache.find(c => c.name === name && c.type === ChannelType.GuildText);
+        if (channel) {
+          await channel.permissionOverwrites.set(overwrites, 'Automatic fix').then(() => fixed++).catch(err => console.error(`Could not fix ${name}:`, err.message));
+        }
+      }
+
+      await interaction.editReply({ content: `✅ Fixed permissions for **${fixed}** channels.`, ephemeral: true });
+    } catch (e) {
+      console.error('fixperms error:', e);
+      await interaction.editReply({ content: '❌ An error occurred while fixing permissions. Check logs.', ephemeral: true }).catch(() => {});
+    }
   }
 
-  // --- /ticket (modal) ---
+  // --- /ticket ---
   if (interaction.commandName === 'ticket') {
     const modal = new ModalBuilder().setCustomId('ticket_modal').setTitle('Support Ticket')
       .addComponents(
@@ -186,15 +192,17 @@ client.on('interactionCreate', async interaction => {
   if (interaction.commandName === 'vouch') {
     const rating = interaction.options.getInteger('rating');
     const comment = interaction.options.getString('comment');
-    addVouch(interaction.user.id, interaction.user.username, rating, comment);
+    try {
+      addVouch(interaction.user.id, interaction.user.username, rating, comment);
+    } catch (e) { console.error(e); }
     const vouchChannelId = getSetting('vouch_channel_id') || process.env.VOUCH_CHANNEL_ID;
     const vouchChannel = client.channels.cache.get(vouchChannelId);
     if (vouchChannel) {
       const embed = new EmbedBuilder().setAuthor({ name: interaction.user.username, iconURL: interaction.user.displayAvatarURL() }).setTitle(`${rating}⭐ Review`).setDescription(comment).setColor(0x00ff00).setTimestamp();
-      await vouchChannel.send({ embeds: [embed] });
+      await vouchChannel.send({ embeds: [embed] }).catch(() => {});
       await interaction.reply({ content: '✅ Review posted!', ephemeral: true });
     } else {
-      await interaction.reply({ content: 'Review saved, but vouch channel not set up.', ephemeral: true });
+      await interaction.reply({ content: 'Review saved, but vouch channel missing.', ephemeral: true });
     }
   }
 
@@ -218,7 +226,7 @@ client.on('interactionCreate', async interaction => {
       insertMany(accounts);
       await updateStockMessage(client);
       await interaction.reply({ content: `✅ Added ${accounts.length} accounts to **${product}**.`, ephemeral: true });
-    } catch (err) { console.error(err); await interaction.reply({ content: '❌ Error.', ephemeral: true }); }
+    } catch (err) { console.error(err); await interaction.reply({ content: '❌ Error.', ephemeral: true }).catch(() => {}); }
   }
 });
 
@@ -266,7 +274,7 @@ client.on('interactionCreate', async interaction => {
       else await ticketChannel.send(`⚠️ ${result.message}`);
     }
     await interaction.reply({ content: `✅ Ticket created in ${ticketChannel}`, ephemeral: true });
-  } catch (err) { console.error(err); await interaction.reply({ content: '❌ Failed to create ticket.', ephemeral: true }); }
+  } catch (err) { console.error(err); await interaction.reply({ content: '❌ Failed to create ticket.', ephemeral: true }).catch(() => {}); }
 });
 
 module.exports = client;
