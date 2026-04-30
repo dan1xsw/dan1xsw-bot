@@ -36,6 +36,13 @@ db.exec(`
   )
 `);
 
+db.exec(`
+  CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT
+  )
+`);
+
 function getAvailableAccount(productName) {
   return db.prepare('SELECT * FROM inventory WHERE product_name = ? AND used = 0 LIMIT 1').get(productName);
 }
@@ -71,4 +78,13 @@ function getProductStockCounts() {
   return db.prepare(`SELECT product_name, COUNT(*) as total, SUM(CASE WHEN used = 0 THEN 1 ELSE 0 END) as available FROM inventory GROUP BY product_name`).all();
 }
 
-module.exports = { db, getAvailableAccount, markAccountUsed, markAccountAvailable, createOrder, getOrderByOrderId, getOrderByDiscordId, addVouch, getProductStockCounts };
+function getSetting(key) {
+  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
+  return row ? row.value : null;
+}
+
+function setSetting(key, value) {
+  db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(key, value);
+}
+
+module.exports = { db, getAvailableAccount, markAccountUsed, markAccountAvailable, createOrder, getOrderByOrderId, getOrderByDiscordId, addVouch, getProductStockCounts, getSetting, setSetting };
